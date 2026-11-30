@@ -1,3 +1,5 @@
+from urllib.parse import quote
+
 import pytest
 
 from xray_ui.models import AppConfig, Inbound, Node
@@ -111,7 +113,6 @@ def test_vmess_ws_import_uses_current_xray_method():
         path="/ws",
         host="cdn.example.com",
         vmess_security="chacha20-poly1305",
-        allow_insecure=True,
         alpn=["http/1.1"],
     )
     node = parse_share_link(build_share_link(original))
@@ -121,7 +122,8 @@ def test_vmess_ws_import_uses_current_xray_method():
     assert outbound["settings"]["security"] == "chacha20-poly1305"
     assert outbound["streamSettings"]["method"] == "websocket"
     assert outbound["streamSettings"]["wsSettings"]["host"] == "cdn.example.com"
-    assert outbound["streamSettings"]["tlsSettings"]["allowInsecure"] is True
+    assert "allowInsecure" not in outbound["streamSettings"]["tlsSettings"]
+    assert build_share_link(node).startswith("vmess://uuid@")
 
 
 def test_xhttp_extra_round_trip():
@@ -141,3 +143,136 @@ def test_xhttp_extra_round_trip():
     parsed = parse_share_link(build_share_link(node))
     assert parsed.xhttp_mode == "stream-up"
     assert parsed.xhttp_extra == node.xhttp_extra
+
+
+def test_tls_ech_import_is_preserved_in_xray_config_and_share_link():
+    ech = "example.com+https://1.1.1.1/dns-query"
+    link = (
+        "vless://uuid@example.com:443?security=tls&type=tcp&sni=inner.example.com"
+        f"&ech={quote(ech, safe='')}#ECH"
+    )
+
+    node = parse_share_link(link)
+
+    assert node.ech_config_list == ech
+    outbound = build_xray_config(
+        AppConfig(nodes=[node], inbounds=[Inbound("test", 1080, node.id)])
+    )["outbounds"][0]
+    assert outbound["streamSettings"]["tlsSettings"]["echConfigList"] == ech
+    assert parse_share_link(build_share_link(node)).ech_config_list == ech
+
+
+def test_tls_certificate_verification_parameters_are_preserved():
+    link = (
+        "vless://uuid@example.com:443?security=tls&type=tcp"
+        "&pcs=AA%3ABB%2CCC&vcn=one.example.com%2Ctwo.example.com#TLS"
+    )
+    node = parse_share_link(link)
+    outbound = build_xray_config(
+        AppConfig(nodes=[node], inbounds=[Inbound("test", 1080, node.id)])
+    )["outbounds"][0]
+
+    assert node.pinned_peer_cert_sha256 == "AA:BB,CC"
+    assert node.verify_peer_cert_by_name == "one.example.com,two.example.com"
+    assert outbound["streamSettings"]["tlsSettings"]["pinnedPeerCertSha256"] == "AA:BB,CC"
+    assert (
+        outbound["streamSettings"]["tlsSettings"]["verifyPeerCertByName"]
+        == "one.example.com,two.example.com"
+    )
+    rebuilt = build_share_link(node)
+    assert "pcs=AA%3ABB%2CCC" in rebuilt
+    assert "vcn=one.example.com%2Ctwo.example.com" in rebuilt
+
+
+@pytest.mark.parametrize("key", ["insecure", "allowInsecure", "allow_insecure"])
+def test_removed_allow_insecure_aliases_are_rejected(key):
+    with pytest.raises(ValueError, match="pcs/vcn"):
+        parse_share_link(f"vless://uuid@example.com:443?security=tls&{key}=1")
+
+
+def test_grpc_exports_standard_service_name():
+    node = Node(
+        "grpc", "vless", "example.com", 443, "uuid", transport="grpc", path="my-service"
+    )
+    link = build_share_link(node)
+    assert "serviceName=my-service" in link
+    assert "path=" not in link
+    assert parse_share_link(link).path == "my-service"
+
+
+def test_http_upgrade_transport_round_trip():
+    transport = "httpupgrade"
+    node = Node(
+        transport,
+        "vless",
+        "example.com",
+        443,
+        "uuid",
+        transport=transport,
+        path="/transport",
+        host="cdn.example.com",
+    )
+    parsed = parse_share_link(build_share_link(node))
+    assert parsed.transport == transport
+    assert parsed.path == node.path
+    assert parsed.host == node.host
+
+
+@pytest.mark.parametrize("transport", ["http", "h2"])
+def test_removed_http_transports_are_rejected(transport):
+    with pytest.raises(ValueError, match="XHTTP"):
+        parse_share_link(f"vless://uuid@example.com:443?type={transport}")
+
+
+def test_kcp_parameters_round_trip_and_config():
+    node = Node(
+        "kcp", "vless", "example.com", 443, "uuid", transport="kcp", kcp_mtu=1350, kcp_tti=30
+    )
+    parsed = parse_share_link(build_share_link(node))
+    outbound = build_xray_config(
+        AppConfig(nodes=[parsed], inbounds=[Inbound("test", 1080, parsed.id)])
+    )["outbounds"][0]
+    assert (parsed.kcp_mtu, parsed.kcp_tti) == (1350, 30)
+    assert outbound["streamSettings"]["kcpSettings"] == {"mtu": 1350, "tti": 30}
+
+
+def test_xhttp_final_mask_round_trip_and_config():
+    final_mask = {
+        "tcp": [
+            {
+                "type": "fragment",
+                "settings": {"packets": "tlshello", "lengths": ["10-20"], "delays": ["1"]},
+            }
+        ]
+    }
+    node = Node(
+        "mask",
+        "vless",
+        "example.com",
+        443,
+        "uuid",
+        transport="xhttp",
+        final_mask=final_mask,
+    )
+    parsed = parse_share_link(build_share_link(node))
+    outbound = build_xray_config(
+        AppConfig(nodes=[parsed], inbounds=[Inbound("test", 1080, parsed.id)])
+    )["outbounds"][0]
+    assert parsed.final_mask == final_mask
+    assert outbound["streamSettings"]["finalmask"] == final_mask
+
+
+def test_query_values_are_not_decoded_twice():
+    ech = "https://dns.example/dns-query?name=%2Finner"
+    node = parse_share_link(
+        "vless://uuid@example.com:443?security=tls&type=tcp&"
+        f"ech={quote(ech, safe='')}"
+    )
+    assert node.ech_config_list == ech
+
+
+def test_legacy_vmess_json_is_still_imported():
+    payload = "eyJ2IjoiMiIsInBzIjoib2xkIiwiYWRkIjoiZXhhbXBsZS5jb20iLCJwb3J0IjoiNDQzIiwiaWQiOiJ1dWlkIiwibmV0Ijoid3MiLCJ0bHMiOiJ0bHMifQ"
+    node = parse_share_link(f"vmess://{payload}")
+    assert node.name == "old"
+    assert node.transport == "websocket"

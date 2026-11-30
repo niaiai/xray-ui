@@ -22,11 +22,16 @@ def _stream_settings(node: Node) -> dict[str, Any]:
     if node.security == "tls":
         stream["tlsSettings"] = {
             "serverName": node.server_name or node.address,
-            "allowInsecure": node.allow_insecure,
             "fingerprint": node.fingerprint,
         }
         if node.alpn:
             stream["tlsSettings"]["alpn"] = node.alpn
+        if node.ech_config_list:
+            stream["tlsSettings"]["echConfigList"] = node.ech_config_list
+        if node.pinned_peer_cert_sha256:
+            stream["tlsSettings"]["pinnedPeerCertSha256"] = node.pinned_peer_cert_sha256
+        if node.verify_peer_cert_by_name:
+            stream["tlsSettings"]["verifyPeerCertByName"] = node.verify_peer_cert_by_name
     elif node.security == "reality":
         stream["realitySettings"] = {
             "serverName": node.server_name,
@@ -39,6 +44,13 @@ def _stream_settings(node: Node) -> dict[str, Any]:
             stream["realitySettings"]["mldsa65Verify"] = node.mldsa65_verify
     if node.transport == "websocket":
         stream["wsSettings"] = {"path": node.path or "/", "host": node.host}
+    elif node.transport == "kcp":
+        settings: dict[str, Any] = {}
+        if node.kcp_mtu:
+            settings["mtu"] = node.kcp_mtu
+        if node.kcp_tti:
+            settings["tti"] = node.kcp_tti
+        stream["kcpSettings"] = settings
     elif node.transport == "grpc":
         stream["grpcSettings"] = {
             "serviceName": node.path,
@@ -52,8 +64,12 @@ def _stream_settings(node: Node) -> dict[str, Any]:
         if node.xhttp_extra:
             settings["extra"] = node.xhttp_extra
         stream["xhttpSettings"] = settings
+    elif node.transport == "httpupgrade":
+        stream["httpupgradeSettings"] = {"path": node.path or "/", "host": node.host}
     elif node.transport == "raw" and node.header_type != "none":
         stream["rawSettings"] = {"header": {"type": node.header_type}}
+    if node.final_mask:
+        stream["finalmask"] = node.final_mask
     return stream
 
 

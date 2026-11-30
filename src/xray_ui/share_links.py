@@ -22,11 +22,13 @@ def _one(query: dict[str, list[str]], key: str, default: str = "") -> str:
 
 
 def _transport(value: str) -> str:
-    return {"tcp": "raw", "ws": "websocket", "h2": "xhttp"}.get(value.lower(), value.lower())
+    return {"tcp": "raw", "ws": "websocket", "h2": "http"}.get(
+        value.lower(), value.lower()
+    )
 
 
 def _link_transport(value: str) -> str:
-    return {"raw": "tcp", "websocket": "ws"}.get(value, value)
+    return {"raw": "tcp", "websocket": "ws", "http": "http"}.get(value, value)
 
 
 def _bool(value: str) -> bool:
@@ -37,7 +39,7 @@ def _json_object(value: str) -> dict:
     if not value:
         return {}
     try:
-        parsed = json.loads(unquote(value))
+        parsed = json.loads(value)
     except json.JSONDecodeError as error:
         raise ValueError("分享链接中的 extra 不是有效 JSON") from error
     if not isinstance(parsed, dict):
@@ -48,21 +50,34 @@ def _json_object(value: str) -> dict:
 def parse_share_link(link: str) -> Node:
     link = link.strip()
     scheme = link.partition(":")[0].lower()
-    if scheme == "vmess":
+    if scheme == "vmess" and "@" not in link.split("://", 1)[1]:
         return _parse_vmess(link)
     if scheme == "ss":
         return _parse_shadowsocks(link)
-    if scheme not in {"vless", "trojan", "socks", "http", "https"}:
+    if scheme not in {"vless", "vmess", "trojan", "socks", "http", "https"}:
         raise ValueError("不支持的分享链接协议")
     parsed = urlsplit(link)
     if not parsed.hostname or not parsed.port:
         raise ValueError("分享链接缺少服务器地址或端口")
     query = parse_qs(parsed.query)
+    insecure = next(
+        (
+            _one(query, key)
+            for key in ("insecure", "allowInsecure", "allow_insecure")
+            if key in query
+        ),
+        "0",
+    )
+    if _bool(insecure):
+        raise ValueError("当前 Xray-core 已移除 allowInsecure，请改用 pcs/vcn 证书校验参数")
     transport = _transport(_one(query, "type", "raw"))
+    if transport == "http":
+        raise ValueError("当前 Xray-core 已移除 HTTP/H2 传输，请改用 XHTTP")
     protocol = "http" if scheme == "https" else scheme
     credential = unquote(parsed.username or "")
     if protocol in {"socks", "http"} and parsed.password is not None:
         credential = f"{credential}:{unquote(parsed.password)}"
+    encryption = _one(query, "encryption", "auto" if protocol == "vmess" else "none")
     return Node(
         name=unquote(parsed.fragment) or f"{protocol}-{parsed.hostname}",
         protocol=protocol,
@@ -73,20 +88,26 @@ def parse_share_link(link: str) -> Node:
         transport=transport,
         server_name=_one(query, "sni"),
         flow=_one(query, "flow"),
-        path=unquote(_one(query, "path", _one(query, "serviceName"))),
+        path=_one(query, "serviceName") if transport == "grpc" else _one(query, "path"),
         host=_one(query, "host"),
         public_key=_one(query, "pbk"),
         short_id=_one(query, "sid"),
         fingerprint=_one(query, "fp", "chrome"),
-        encryption=_one(query, "encryption", "none"),
-        allow_insecure=_bool(_one(query, "allowInsecure", "0")),
+        encryption=encryption if protocol == "vless" else "none",
+        vmess_security=encryption if protocol == "vmess" else "auto",
         alpn=[item for item in _one(query, "alpn").split(",") if item],
-        spider_x=unquote(_one(query, "spx")),
+        ech_config_list=_one(query, "ech"),
+        pinned_peer_cert_sha256=_one(query, "pcs"),
+        verify_peer_cert_by_name=_one(query, "vcn"),
+        spider_x=_one(query, "spx"),
         mldsa65_verify=_one(query, "pqv"),
         grpc_authority=_one(query, "authority", _one(query, "host")),
         grpc_multi_mode=transport == "grpc" and _one(query, "mode") == "multi",
         xhttp_mode=_one(query, "mode") if transport == "xhttp" else "",
         xhttp_extra=_json_object(_one(query, "extra")) if transport == "xhttp" else {},
+        final_mask=_json_object(_one(query, "fm")),
+        kcp_mtu=int(_one(query, "mtu", "0")) if transport == "kcp" else 0,
+        kcp_tti=int(_one(query, "tti", "0")) if transport == "kcp" else 0,
         header_type=_one(query, "headerType", "none"),
     )
 
@@ -94,6 +115,10 @@ def parse_share_link(link: str) -> Node:
 def _parse_vmess(link: str) -> Node:
     try:
         value = json.loads(_b64decode(link.split("://", 1)[1]))
+        if _bool(str(value.get("allowInsecure") or "0")):
+            raise ValueError(
+                "当前 Xray-core 已移除 allowInsecure，请改用 pcs/vcn 证书校验参数"
+            )
         transport = _transport(str(value.get("net", "raw")))
         return Node(
             name=str(value.get("ps") or f"vmess-{value['add']}"),
@@ -108,8 +133,10 @@ def _parse_vmess(link: str) -> Node:
             host=str(value.get("host") or ""),
             fingerprint=str(value.get("fp") or "chrome"),
             vmess_security=str(value.get("scy") or "auto"),
-            allow_insecure=_bool(str(value.get("allowInsecure") or "0")),
             alpn=[item for item in str(value.get("alpn") or "").split(",") if item],
+            ech_config_list=str(value.get("ech") or ""),
+            pinned_peer_cert_sha256=str(value.get("pcs") or ""),
+            verify_peer_cert_by_name=str(value.get("vcn") or ""),
             grpc_authority=str(value.get("authority") or value.get("host") or ""),
             grpc_multi_mode=transport == "grpc" and str(value.get("type") or "") == "multi",
             header_type=str(value.get("type") or "none") if transport == "raw" else "none",
@@ -146,32 +173,8 @@ def _parse_shadowsocks(link: str) -> Node:
 
 
 def build_share_link(node: Node) -> str:
-    if node.protocol == "vmess":
-        value = {
-            "v": "2",
-            "ps": node.name,
-            "add": node.address,
-            "port": str(node.port),
-            "id": node.credential,
-            "aid": "0",
-            "scy": node.vmess_security,
-            "net": _link_transport(node.transport),
-            "type": (
-                "multi"
-                if node.transport == "grpc" and node.grpc_multi_mode
-                else node.header_type
-                if node.transport == "raw"
-                else "none"
-            ),
-            "host": node.host,
-            "path": node.path,
-            "tls": "" if node.security == "none" else node.security,
-            "sni": node.server_name,
-            "fp": node.fingerprint,
-            "alpn": ",".join(node.alpn),
-            "allowInsecure": "1" if node.allow_insecure else "0",
-        }
-        return "vmess://" + _b64encode(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
+    if node.transport == "http":
+        raise ValueError("当前 Xray-core 已移除 HTTP/H2 传输，请改用 XHTTP")
     if node.protocol == "shadowsocks":
         userinfo = _b64encode(f"{node.method}:{node.credential}")
         return f"ss://{userinfo}@{_endpoint(node.address, node.port)}#{quote(node.name)}"
@@ -186,7 +189,7 @@ def build_share_link(node: Node) -> str:
         return f"{scheme}://{auth}{_endpoint(node.address, node.port)}#{quote(node.name)}"
 
     query = {
-        "encryption": node.encryption,
+        "encryption": node.vmess_security if node.protocol == "vmess" else node.encryption,
         "security": node.security,
         "type": _link_transport(node.transport),
     }
@@ -201,12 +204,20 @@ def build_share_link(node: Node) -> str:
         "spx": node.spider_x,
         "pqv": node.mldsa65_verify,
         "alpn": ",".join(node.alpn),
-        "allowInsecure": "1" if node.allow_insecure else "",
+        "ech": node.ech_config_list,
+        "pcs": node.pinned_peer_cert_sha256,
+        "vcn": node.verify_peer_cert_by_name,
+        "fm": json.dumps(node.final_mask, separators=(",", ":")) if node.final_mask else "",
         "headerType": node.header_type if node.header_type != "none" else "",
     }
     if node.transport == "grpc":
+        optional.pop("path", None)
+        optional["serviceName"] = node.path
         optional["authority"] = node.grpc_authority
         optional["mode"] = "multi" if node.grpc_multi_mode else "gun"
+    elif node.transport == "kcp":
+        optional["mtu"] = str(node.kcp_mtu) if node.kcp_mtu else ""
+        optional["tti"] = str(node.kcp_tti) if node.kcp_tti else ""
     elif node.transport == "xhttp":
         optional["mode"] = node.xhttp_mode
         optional["extra"] = (

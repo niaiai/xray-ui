@@ -32,24 +32,31 @@ class Node:
     method: str = "aes-128-gcm"
     encryption: str = "none"
     vmess_security: str = "auto"
-    allow_insecure: bool = False
     alpn: list[str] = field(default_factory=list)
+    ech_config_list: str = ""
+    pinned_peer_cert_sha256: str = ""
+    verify_peer_cert_by_name: str = ""
     spider_x: str = ""
     mldsa65_verify: str = ""
     grpc_authority: str = ""
     grpc_multi_mode: bool = False
     xhttp_mode: str = ""
     xhttp_extra: dict[str, Any] = field(default_factory=dict)
+    final_mask: dict[str, Any] = field(default_factory=dict)
+    kcp_mtu: int = 0
+    kcp_tti: int = 0
     header_type: str = "none"
     id: str = field(default_factory=new_id)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> Node:
         migrated = dict(value)
+        # Xray 26 已移除 allowInsecure；读取旧配置时丢弃这个无效字段。
+        migrated.pop("allow_insecure", None)
         migrated["transport"] = {
             "tcp": "raw",
             "ws": "websocket",
-            "h2": "xhttp",
+            "h2": "http",
         }.get(str(migrated.get("transport", "raw")).lower(), migrated.get("transport", "raw"))
         return cls(**migrated)
 
@@ -157,9 +164,22 @@ class AppConfig:
                 errors.append(f"节点 {node.name} 的端口无效")
             if node.protocol not in {"vless", "vmess", "trojan", "shadowsocks", "socks", "http"}:
                 errors.append(f"节点 {node.name} 的协议不受支持")
-            if node.transport not in {"raw", "websocket", "grpc", "xhttp"}:
+            if node.transport == "http":
+                errors.append(f"节点 {node.name} 使用了已移除的 HTTP/H2 传输，请改用 XHTTP")
+            elif node.transport not in {
+                "raw",
+                "websocket",
+                "kcp",
+                "grpc",
+                "httpupgrade",
+                "xhttp",
+            }:
                 errors.append(f"节点 {node.name} 的传输方式 {node.transport} 暂不支持")
-            if node.security == "reality" and node.transport not in {"raw", "grpc", "xhttp"}:
+            if node.security == "reality" and node.transport not in {
+                "raw",
+                "grpc",
+                "xhttp",
+            }:
                 errors.append(f"节点 {node.name} 的 REALITY 不支持 {node.transport} 传输")
             if node.protocol in {"vless", "vmess", "trojan", "shadowsocks"} and not node.credential:
                 errors.append(f"节点 {node.name} 缺少 UUID 或密码")

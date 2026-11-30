@@ -14,6 +14,22 @@ def test_json_round_trip(tmp_path):
     assert json.loads(store.path.read_text(encoding="utf-8"))["schema_version"] == 2
 
 
+def test_old_allow_insecure_field_is_migrated():
+    node = Node.from_dict(
+        {
+            "name": "旧节点",
+            "protocol": "vless",
+            "address": "example.com",
+            "port": 443,
+            "credential": "uuid",
+            "allow_insecure": True,
+        }
+    )
+
+    assert node.name == "旧节点"
+    assert "allow_insecure" not in node.__dataclass_fields__
+
+
 def test_old_transport_names_are_migrated(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(

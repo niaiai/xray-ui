@@ -136,6 +136,9 @@ class NodeDialog(QDialog):
         self.security = QLineEdit("tls")
         self.transport = QLineEdit("raw")
         self.server_name = QLineEdit()
+        self.ech_config_list = QLineEdit()
+        self.pinned_peer_cert_sha256 = QLineEdit()
+        self.verify_peer_cert_by_name = QLineEdit()
         for label, widget in (
             ("名称", self.name),
             ("协议", self.protocol),
@@ -145,6 +148,9 @@ class NodeDialog(QDialog):
             ("安全", self.security),
             ("传输", self.transport),
             ("SNI", self.server_name),
+            ("ECH", self.ech_config_list),
+            ("证书 SHA-256", self.pinned_peer_cert_sha256),
+            ("证书名称校验", self.verify_peer_cert_by_name),
         ):
             form.addRow(label, widget)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -160,6 +166,9 @@ class NodeDialog(QDialog):
             self.security.setText(node.security)
             self.transport.setText(node.transport)
             self.server_name.setText(node.server_name)
+            self.ech_config_list.setText(node.ech_config_list)
+            self.pinned_peer_cert_sha256.setText(node.pinned_peer_cert_sha256)
+            self.verify_peer_cert_by_name.setText(node.verify_peer_cert_by_name)
 
     def value(self) -> Node:
         values = {
@@ -171,6 +180,9 @@ class NodeDialog(QDialog):
             "security": self.security.text().strip().lower(),
             "transport": self.transport.text().strip().lower(),
             "server_name": self.server_name.text().strip(),
+            "ech_config_list": self.ech_config_list.text().strip(),
+            "pinned_peer_cert_sha256": self.pinned_peer_cert_sha256.text().strip(),
+            "verify_peer_cert_by_name": self.verify_peer_cert_by_name.text().strip(),
         }
         return replace(self.node, **values) if self.node else Node(**values)
 
