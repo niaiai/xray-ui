@@ -2,7 +2,7 @@
 
 面向 Windows 的轻量级 Xray-core 图形管理器。通过表单管理节点、入站、路由和更新，日常使用无需手动编辑 Xray JSON。
 
-[下载最新版 XrayUI.exe](https://github.com/niaiai/xray-ui/releases/latest/download/XrayUI.exe) · [查看所有版本](https://github.com/niaiai/xray-ui/releases)
+[下载 Xray UI v0.3.0](https://github.com/niaiai/xray-ui/releases/download/v0.3.0/XrayUI-v0.3.0.exe) · [查看最新版本](https://github.com/niaiai/xray-ui/releases/latest) · [查看所有版本](https://github.com/niaiai/xray-ui/releases)
 
 ## 界面预览
 
@@ -30,7 +30,7 @@
 
 ## 下载与安装
 
-1. 从 [Releases](https://github.com/niaiai/xray-ui/releases) 下载最新版 `XrayUI.exe`。
+1. 从 [Releases](https://github.com/niaiai/xray-ui/releases) 下载最新版 `XrayUI-v版本号.exe`。
 2. 将程序放到一个具有写入权限的独立目录中，然后直接运行。
 3. 首次启动后点击“下载/更新 Xray”，程序会自动安装 `xray.exe`、`geoip.dat` 和 `geosite.dat`。
 
@@ -39,13 +39,14 @@
 ## 功能概览
 
 - 管理 VLESS、VMess、Trojan、Shadowsocks、SOCKS5、HTTP/HTTPS 出口节点
-- 管理多个订阅地址及历史记录，从明文或 Base64 订阅更新节点，并在独立“订阅”页管理和测试
+- 管理多个订阅地址，从明文或 Base64 订阅更新节点；每个订阅使用独立顶部 Tab
 - 支持 SOCKS5 和 HTTP 入站，可配置监听地址、端口及用户名/密码鉴权
 - 每个入站可绑定单个节点，或选择部分/全部节点进行 Round Robin 轮询
 - 支持全局代理、跳过 CN、私有地址直连、全局代理域名和全局直连域名
 - 使用流量嗅探恢复 HTTP Host / TLS SNI，修正客户端传入的污染 IP
-- 内置可配置的可信 DoH，默认使用 Cloudflare IPv4 DNS
-- Xray 目录默认使用当前目录 `./`，可信 DNS 可留空禁用，并可选择启用 IPv6
+- 内置可配置的多 DNS，默认并行使用阿里 DoH 与 Cloudflare IPv4 DoH
+- 支持 DNS 响应测速、缓存、过期缓存、失败回退、启动地址映射及 DNS 查询强制直连
+- Xray 目录默认使用当前目录 `./`；可信 DNS 可留空禁用，本机无 IPv6 时保持 IPv6 关闭即可
 - 可启用或关闭 Xray 运行日志，配置日志等级及日志文件路径
 - 导入、导出常见分享链接，并保留 TLS、REALITY、WebSocket、gRPC、XHTTP 等参数
 - 单节点右键测试，或通过“全部测试”依次检测所有节点
@@ -59,7 +60,7 @@
 
 1. 启动 `XrayUI.exe`。
 2. 点击“下载/更新 Xray”，程序会在当前目录安装 `xray.exe`、`geoip.dat` 和 `geosite.dat`。
-3. 在“节点”页面新增节点，或通过“从链接导入”批量导入。
+3. 在“节点”页面新增节点、通过“从链接导入”批量导入，或点击“增加订阅”拉取订阅节点。
 4. 在“入站”页面新增 SOCKS5 或 HTTP 入站，并选择出口节点。
 5. 点击“启动”。
 6. 将浏览器、Proxifier 或其他客户端指向配置的监听地址和端口。
@@ -86,6 +87,16 @@
 - 复制节点分享链接
 
 HTTPS 上游代理在内部表示为 HTTP + TLS，导出时仍保持 `https://`。
+
+## 订阅
+
+- 点击任意订阅页中的“增加订阅”，填写 HTTP 或 HTTPS 订阅地址。
+- 支持每行一个分享链接的明文订阅，以及 Base64 编码的分享链接列表。
+- 第一个订阅显示为“订阅”，后续订阅依次显示为“订阅2”“订阅3”……。
+- 每个顶部 Tab 只展示对应订阅的节点，可独立更新、删除、复制链接、测试单个节点或测试全部节点。
+- 订阅节点与手动节点分开显示，但都可以作为入站的单节点或轮询出口。
+- 更新订阅时会保留未变化节点的内部标识；如果更新或删除会移除正在使用的节点，程序将阻止操作并提示。
+- 单次订阅响应限制为 10 MB，避免异常订阅占用过多内存。
 
 ## 入站
 
@@ -140,6 +151,8 @@ https://1.1.1.1/dns-query
 
 当前使用 IPv4 查询，并启用缓存、过期缓存快速响应、并行查询和失败回退。可在“设置 → 可信 DNS”中每行填写一个地址，并通过“测试 DNS”查看响应耗时；全部留空表示关闭内置可信 DNS。
 
+对于常见 DoH 域名，程序会自动生成启动地址映射，避免解析 DoH 服务自身时形成依赖循环。私有域名使用系统 DNS；公共 DNS 查询使用独立标签强制直连，不会误走代理出口。
+
 限制：纯 IP 流量、无法嗅探域名的协议以及隐藏 SNI 的流量无法恢复原始域名。使用 Proxifier 时，仍建议在 `Profile → Name Resolution` 中启用通过代理解析域名。
 
 ## Proxifier 配置
@@ -167,6 +180,8 @@ Action: Direct
 - 再次打开 UI：通过 PID 和可执行文件路径校验并关联原有 Xray，可继续停止它。
 - 托盘“全部退出”：停止 Xray，然后关闭 UI。
 - 托盘“停止 Xray”：仅停止核心，保留 UI。
+
+如果关闭 UI 时正在更新订阅、测试 DNS、测试节点或下载 Xray，窗口会先隐藏，并在后台任务安全结束后退出，避免强制销毁线程导致程序异常终止。
 
 只有由当前版本启动并写入 PID 文件的 Xray 才能被重新关联，不会按进程名称盲目关联其他 Xray 实例。
 
@@ -219,3 +234,5 @@ dist\XrayUI.exe
 .\.venv\Scripts\python.exe -m pytest
 .\.venv\Scripts\python.exe -m ruff check src tests
 ```
+
+当前版本包含 64 项自动化测试，覆盖配置生成、配置迁移、分享链接、订阅解析、DNS 测试、进程管理和更新流程。
