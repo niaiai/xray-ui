@@ -1,8 +1,32 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 
 from .models import AppConfig, Node
+
+DNS_BOOTSTRAP_HOSTS = {
+    "dns.google": (["8.8.8.8", "8.8.4.4"], ["2001:4860:4860::8888", "2001:4860:4860::8844"]),
+    "dns.alidns.com": (["223.5.5.5", "223.6.6.6"], ["2400:3200::1", "2400:3200:baba::1"]),
+    "one.one.one.one": (["1.1.1.1", "1.0.0.1"], ["2606:4700:4700::1111", "2606:4700:4700::1001"]),
+    "cloudflare-dns.com": (
+        ["104.16.249.249", "104.16.248.249"],
+        ["2606:4700::6810:f8f9", "2606:4700::6810:f9f9"],
+    ),
+    "doh.pub": (["1.12.12.12", "120.53.53.53"], []),
+    "dot.pub": (["1.12.12.12", "120.53.53.53"], []),
+    "dns.quad9.net": (["9.9.9.9", "149.112.112.112"], ["2620:fe::fe", "2620:fe::9"]),
+}
+
+
+def _dns_hosts(servers: list[str], enable_ipv6: bool) -> dict[str, list[str]]:
+    hosts: dict[str, list[str]] = {}
+    for server in servers:
+        hostname = urlsplit(server).hostname
+        if hostname in DNS_BOOTSTRAP_HOSTS:
+            ipv4, ipv6 = DNS_BOOTSTRAP_HOSTS[hostname]
+            hosts[hostname] = ipv4 + ipv6 if enable_ipv6 else ipv4
+    return hosts
 
 
 def _unique_tag(name: str, used: set[str]) -> str:
@@ -125,9 +149,7 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
     proxy_domains = [normalize_domain(value) for value in config.proxy_domains if value.strip()]
     direct_domains = [normalize_domain(value) for value in config.direct_domains if value.strip()]
     used_outbound_tags = {"direct"}
-    outbound_tags = {
-        node.id: _unique_tag(node.name, used_outbound_tags) for node in config.nodes
-    }
+    outbound_tags = {node.id: _unique_tag(node.name, used_outbound_tags) for node in config.nodes}
     used_inbound_tags: set[str] = set()
     used_balancer_tags: set[str] = set()
     for inbound in config.inbounds:
@@ -157,9 +179,7 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
                 "sniffing": {
                     "enabled": True,
                     "destOverride": (
-                        ["http", "tls", "quic"]
-                        if inbound.protocol == "socks"
-                        else ["http", "tls"]
+                        ["http", "tls", "quic"] if inbound.protocol == "socks" else ["http", "tls"]
                     ),
                     # 允许用 TLS SNI / HTTP Host 覆盖客户端传入的污染 IP。
                     "routeOnly": False,
@@ -226,9 +246,7 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
         rules.append({"type": "field", "inboundTag": tags, **proxy_target})
 
     log_config = {
-        "loglevel": (
-            config.settings.xray_log_level if config.settings.enable_xray_log else "none"
-        )
+        "loglevel": (config.settings.xray_log_level if config.settings.enable_xray_log else "none")
     }
     if config.settings.enable_xray_log and config.settings.xray_log_file.strip():
         log_config["error"] = config.settings.xray_log_file.strip()
@@ -244,13 +262,34 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
             "balancers": balancers,
         },
     }
-    dns_server = config.settings.dns_server.strip()
-    if dns_server:
+    dns_servers = [value.strip() for value in config.settings.dns_servers if value.strip()]
+    if dns_servers:
+        rules.insert(
+            0,
+            {
+                "type": "field",
+                "inboundTag": ["dns-module"],
+                "outboundTag": "direct",
+            },
+        )
         runtime["dns"] = {
-            "servers": [dns_server],
+            "hosts": _dns_hosts(dns_servers, config.settings.enable_ipv6),
+            "servers": [
+                {
+                    "address": "localhost",
+                    "domains": ["geosite:private"],
+                    "skipFallback": True,
+                },
+                *dns_servers,
+            ],
             "queryStrategy": "UseIP" if config.settings.enable_ipv6 else "UseIPv4",
-            "disableFallback": True,
-            "useSystemHosts": False,
+            "disableCache": False,
+            "serveStale": True,
+            "serveExpiredTTL": 86400,
+            "disableFallback": False,
+            "enableParallelQuery": True,
+            "useSystemHosts": True,
+            "tag": "dns-module",
         }
     return runtime
 

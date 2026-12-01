@@ -84,9 +84,7 @@ def test_old_direct_domains_name_is_migrated_to_proxy_domains():
 
 
 def test_current_direct_domains_are_kept_as_direct_domains():
-    config = AppConfig.from_dict(
-        {"schema_version": 2, "direct_domains": ["example.cn"]}
-    )
+    config = AppConfig.from_dict({"schema_version": 2, "direct_domains": ["example.cn"]})
     assert config.proxy_domains == []
     assert config.direct_domains == ["example.cn"]
 
@@ -99,11 +97,36 @@ def test_ghproxy_is_enabled_by_default_and_empty_old_value_is_migrated():
     assert migrated.use_ghproxy is True
     assert migrated.ghproxy == "https://gh-proxy.com"
     assert migrated.dns_server == "https://1.1.1.1/dns-query"
+    assert migrated.dns_servers == [
+        "https://dns.alidns.com/dns-query",
+        "https://1.1.1.1/dns-query",
+    ]
     assert migrated.xray_dir == "./"
     assert migrated.enable_ipv6 is False
     assert migrated.enable_xray_log is True
     assert migrated.xray_log_level == "warning"
     assert migrated.xray_log_file == "./log/xray.log"
+
+
+def test_old_subscription_url_is_migrated_to_history_and_nodes():
+    config = AppConfig.from_dict(
+        {
+            "settings": {"subscription_url": "https://example.com/sub"},
+            "nodes": [
+                {
+                    "name": "订阅节点",
+                    "protocol": "trojan",
+                    "address": "example.com",
+                    "port": 443,
+                    "credential": "password",
+                    "subscription": True,
+                }
+            ],
+        }
+    )
+
+    assert config.settings.subscription_urls == ["https://example.com/sub"]
+    assert config.nodes[0].subscription_url == "https://example.com/sub"
 
 
 def test_default_store_migrates_legacy_config_next_to_application(tmp_path, monkeypatch):

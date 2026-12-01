@@ -8,6 +8,10 @@ def sample_config(mode="global"):
     return AppConfig(nodes=[node], inbounds=[inbound]), node, inbound
 
 
+def without_dns_rule(rules):
+    return [rule for rule in rules if rule.get("inboundTag") != ["dns-module"]]
+
+
 def test_global_routes_both_internal_inbounds_to_selected_node():
     config, _node, _inbound = sample_config()
     result = build_xray_config(config)
@@ -18,7 +22,7 @@ def test_global_routes_both_internal_inbounds_to_selected_node():
 
 def test_bypass_cn_rules_precede_default_node_rule():
     config, _node, _inbound = sample_config("bypass_cn")
-    rules = build_xray_config(config)["routing"]["rules"]
+    rules = without_dns_rule(build_xray_config(config)["routing"]["rules"])
     assert rules[0]["ip"] == ["geoip:private"]
     assert rules[1]["domain"] == ["geosite:cn"]
     assert rules[2]["ip"] == ["geoip:cn"]
@@ -27,12 +31,12 @@ def test_bypass_cn_rules_precede_default_node_rule():
 
 def test_private_bypass_is_enabled_by_default_and_can_be_disabled():
     config, _node, inbound = sample_config()
-    rules = build_xray_config(config)["routing"]["rules"]
+    rules = without_dns_rule(build_xray_config(config)["routing"]["rules"])
     assert rules[0]["ip"] == ["geoip:private"]
     assert rules[0]["inboundTag"] == ["入口 A"]
     assert rules[1]["outboundTag"] == "节点 A"
     inbound.skip_private = False
-    rules = build_xray_config(config)["routing"]["rules"]
+    rules = without_dns_rule(build_xray_config(config)["routing"]["rules"])
     assert len(rules) == 1
     assert rules[0]["outboundTag"] == "节点 A"
 
@@ -49,16 +53,37 @@ def test_inbound_overrides_polluted_ip_and_uses_trusted_dns():
     result = build_xray_config(config)
     assert result["inbounds"][0]["sniffing"]["routeOnly"] is False
     assert result["dns"] == {
-        "servers": ["https://1.1.1.1/dns-query"],
+        "hosts": {
+            "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
+        },
+        "servers": [
+            {
+                "address": "localhost",
+                "domains": ["geosite:private"],
+                "skipFallback": True,
+            },
+            "https://dns.alidns.com/dns-query",
+            "https://1.1.1.1/dns-query",
+        ],
         "queryStrategy": "UseIPv4",
-        "disableFallback": True,
-        "useSystemHosts": False,
+        "disableCache": False,
+        "serveStale": True,
+        "serveExpiredTTL": 86400,
+        "disableFallback": False,
+        "enableParallelQuery": True,
+        "useSystemHosts": True,
+        "tag": "dns-module",
+    }
+    assert result["routing"]["rules"][0] == {
+        "type": "field",
+        "inboundTag": ["dns-module"],
+        "outboundTag": "direct",
     }
 
 
 def test_trusted_dns_can_be_disabled():
     config, _, _inbound = sample_config()
-    config.settings.dns_server = ""
+    config.settings.dns_servers = []
     assert "dns" not in build_xray_config(config)
 
 
@@ -139,7 +164,7 @@ def test_inbound_authentication_requires_both_username_and_password():
 def test_proxy_domains_are_normalized_and_override_bypass_rules():
     config, _, _inbound = sample_config("bypass_cn")
     config.proxy_domains = ["example.com", "*.example.org", "full:a.test"]
-    rules = build_xray_config(config)["routing"]["rules"]
+    rules = without_dns_rule(build_xray_config(config)["routing"]["rules"])
     assert rules[0]["domain"] == ["domain:example.com", "domain:example.org", "full:a.test"]
     assert rules[0]["inboundTag"] == ["入口 A"]
     assert rules[0]["outboundTag"] == "节点 A"
@@ -151,10 +176,8 @@ def test_proxy_domains_use_inbound_round_robin_balancer():
     first = Node("一", "vless", "one.example.com", 443, "uuid-1")
     second = Node("二", "vless", "two.example.com", 443, "uuid-2")
     inbound = Inbound("轮询入口", 10808, first.id, round_robin=True)
-    config = AppConfig(
-        nodes=[first, second], inbounds=[inbound], proxy_domains=["google.com"]
-    )
-    rule = build_xray_config(config)["routing"]["rules"][0]
+    config = AppConfig(nodes=[first, second], inbounds=[inbound], proxy_domains=["google.com"])
+    rule = without_dns_rule(build_xray_config(config)["routing"]["rules"])[0]
     assert rule["domain"] == ["domain:google.com"]
     assert rule["balancerTag"] == "轮询入口 轮询"
 
@@ -165,10 +188,15 @@ def test_direct_domains_are_normalized_and_force_direct_for_every_inbound():
     config.direct_domains = ["example.cn", "*.internal.example"]
 
     rules = build_xray_config(config)["routing"]["rules"]
-    direct_rules = [rule for rule in rules if rule.get("domain") == [
-        "domain:example.cn",
-        "domain:internal.example",
-    ]]
+    direct_rules = [
+        rule
+        for rule in rules
+        if rule.get("domain")
+        == [
+            "domain:example.cn",
+            "domain:internal.example",
+        ]
+    ]
     assert [rule["inboundTag"] for rule in direct_rules] == [["入口 A"], ["入口 B"]]
     assert all(rule["outboundTag"] == "direct" for rule in direct_rules)
 

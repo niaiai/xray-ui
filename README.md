@@ -39,6 +39,7 @@
 ## 功能概览
 
 - 管理 VLESS、VMess、Trojan、Shadowsocks、SOCKS5、HTTP/HTTPS 出口节点
+- 管理多个订阅地址及历史记录，从明文或 Base64 订阅更新节点，并在独立“订阅”页管理和测试
 - 支持 SOCKS5 和 HTTP 入站，可配置监听地址、端口及用户名/密码鉴权
 - 每个入站可绑定单个节点，或选择部分/全部节点进行 Round Robin 轮询
 - 支持全局代理、跳过 CN、私有地址直连、全局代理域名和全局直连域名
@@ -128,15 +129,16 @@ geosite:google
 部分网络会把 Google、YouTube 等域名解析到错误 IP。程序通过两个步骤降低 DNS 污染影响：
 
 1. 从 HTTP Host 或 TLS SNI 中恢复原始域名，并用域名覆盖客户端传入的错误 IP。
-2. 使用可信 DNS over HTTPS 重新解析域名。
+2. 并行使用多个可信 DNS over HTTPS 重新解析域名，自动使用较快响应并在失败时回退。
 
 默认配置：
 
 ```text
+https://dns.alidns.com/dns-query
 https://1.1.1.1/dns-query
 ```
 
-当前使用 IPv4 查询，以避免本机无可用 IPv6 路由或 IPv6 DNS 污染造成连接超时。可在“设置 → 可信 DNS”中修改地址；留空表示关闭内置可信 DNS。
+当前使用 IPv4 查询，并启用缓存、过期缓存快速响应、并行查询和失败回退。可在“设置 → 可信 DNS”中每行填写一个地址，并通过“测试 DNS”查看响应耗时；全部留空表示关闭内置可信 DNS。
 
 限制：纯 IP 流量、无法嗅探域名的协议以及隐藏 SNI 的流量无法恢复原始域名。使用 Proxifier 时，仍建议在 `Profile → Name Resolution` 中启用通过代理解析域名。
 

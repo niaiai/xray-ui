@@ -41,11 +41,13 @@ from PySide6.QtWidgets import (
 )
 
 from .app_logging import configure_logging
+from .dns_tester import test_dns_server
 from .models import AppConfig, Inbound, Node
 from .node_tester import test_node
 from .process import XrayProcessManager
 from .share_links import build_share_link, parse_share_link
 from .storage import JsonConfigStore, application_dir, default_data_dir
+from .subscription import fetch_subscription
 from .updater import XrayUpdater
 from .windows import set_start_with_windows
 
@@ -114,6 +116,40 @@ class NodeTestWorker(QThread):
             self.done.emit(self.node.id, self.node.name, result.elapsed_ms)
         except Exception as error:
             self.failed.emit(self.node.id, self.node.name, str(error))
+
+
+class SubscriptionWorker(QThread):
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, url: str) -> None:
+        super().__init__()
+        self.url = url
+
+    def run(self) -> None:
+        try:
+            self.done.emit(fetch_subscription(self.url))
+        except Exception as error:
+            self.failed.emit(str(error))
+
+
+class DnsTestWorker(QThread):
+    done = Signal(object)
+
+    def __init__(self, servers: list[str]) -> None:
+        super().__init__()
+        self.servers = servers
+
+    def run(self) -> None:
+        results: list[tuple[str, int | None, str]] = []
+        for server in self.servers:
+            if self.isInterruptionRequested():
+                break
+            try:
+                results.append((server, test_dns_server(server), ""))
+            except Exception as error:
+                results.append((server, None, str(error)))
+        self.done.emit(results)
 
 
 class LogBridge(QObject):
@@ -364,12 +400,15 @@ class MainWindow(QMainWindow):
         self.manager = XrayProcessManager(self.log_bridge.message.emit)
         self.worker: UpdateWorker | None = None
         self.test_worker: NodeTestWorker | None = None
+        self.subscription_worker: SubscriptionWorker | None = None
+        self.dns_test_worker: DnsTestWorker | None = None
         self.test_queue: list[str] = []
         self.testing_all_nodes = False
         self.test_batch_success = 0
         self.test_batch_failed = 0
         self.node_results: dict[str, tuple[str, bool]] = {}
         self.closing_all = False
+        self.pending_close = False
         self.setWindowTitle("Xray UI")
         self.resize(920, 620)
         self.setStyleSheet(
@@ -412,6 +451,7 @@ class MainWindow(QMainWindow):
         self.exit_ui_button.clicked.connect(self._exit_app)
 
         tabs = QTabWidget()
+        self.tabs = tabs
         self.node_table = QTableWidget(0, 5)
         self.node_table.setHorizontalHeaderLabels(["名称", "协议", "地址", "端口", "测试结果"])
         self.inbound_table = QTableWidget(0, 7)
@@ -425,13 +465,16 @@ class MainWindow(QMainWindow):
                 self.remove_node,
                 (
                     ("import", "从链接导入", self.import_node),
-                    ("copy", "复制分享链接", self.copy_node_link),
+                    ("copy", "复制分享链接", lambda: self.copy_node_link()),
                     ("test", "全部测试", self.test_all_nodes),
                     ("edit", "编辑", self.edit_node),
                 ),
             ),
             "节点",
         )
+        self.subscription_pages: list[QWidget] = []
+        self.subscription_controls: list[tuple[str, dict[str, QPushButton], QTableWidget]] = []
+        self._insert_subscription_pages()
         tabs.addTab(
             self._table_page(
                 self.inbound_table,
@@ -484,6 +527,84 @@ class MainWindow(QMainWindow):
         self.node_table.itemDoubleClicked.connect(lambda _: self.edit_node())
         self.inbound_table.itemDoubleClicked.connect(lambda _: self.edit_inbound())
         self.update_action_states()
+
+    def _insert_subscription_pages(self) -> None:
+        urls = self.config.settings.subscription_urls or [""]
+        for offset, url in enumerate(urls):
+            page = self._subscription_page(url)
+            title = "订阅" if offset == 0 else f"订阅{offset + 1}"
+            self.tabs.insertTab(1 + offset, page, title)
+            self.subscription_pages.append(page)
+
+    def _rebuild_subscription_pages(self) -> None:
+        for page in self.subscription_pages:
+            index = self.tabs.indexOf(page)
+            if index >= 0:
+                self.tabs.removeTab(index)
+            page.deleteLater()
+        self.subscription_pages.clear()
+        self.subscription_controls.clear()
+        self._insert_subscription_pages()
+
+    def _subscription_page(self, url: str) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(9, 18, 9, 9)
+        url_row = QHBoxLayout()
+        url_row.addWidget(QLabel("订阅地址"))
+        address = QLineEdit(url)
+        address.setReadOnly(True)
+        address.setPlaceholderText("尚未增加订阅")
+        url_row.addWidget(address, 1)
+        add = QPushButton("增加订阅")
+        add.clicked.connect(self.add_subscription)
+        url_row.addWidget(add)
+        update = QPushButton("更新订阅")
+        update.clicked.connect(lambda: self.update_subscription(url))
+        url_row.addWidget(update)
+        remove = QPushButton("删除订阅")
+        remove.clicked.connect(lambda: self.remove_subscription(url))
+        url_row.addWidget(remove)
+        layout.addLayout(url_row)
+        table = QTableWidget(0, 5)
+        table.setHorizontalHeaderLabels(["名称", "协议", "地址", "端口", "测试结果"])
+        layout.addWidget(table)
+        actions = QHBoxLayout()
+        actions.addStretch()
+        copy = QPushButton("复制分享链接")
+        copy.clicked.connect(lambda: self.copy_node_link(table))
+        test = QPushButton("测试此节点")
+        test.clicked.connect(lambda: self.test_selected_node(table))
+        test_all = QPushButton("测试全部")
+        test_all.clicked.connect(lambda: self.test_all_subscription_nodes(url))
+        actions.addWidget(copy)
+        actions.addWidget(test)
+        actions.addWidget(test_all)
+        layout.addLayout(actions)
+        buttons = {
+            "add": add,
+            "update": update,
+            "remove": remove,
+            "copy": copy,
+            "test": test,
+            "test_all": test_all,
+        }
+        self.subscription_controls.append((url, buttons, table))
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setAlternatingRowColors(True)
+        table.verticalHeader().setVisible(False)
+        header = table.horizontalHeader()
+        for column, width in enumerate((140, 100, 200, 90, 200)):
+            table.setColumnWidth(column, width)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        table.itemSelectionChanged.connect(self.update_action_states)
+        table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        table.customContextMenuRequested.connect(
+            lambda position: self._show_node_context_menu(position, table)
+        )
+        return page
 
     def _table_page(self, table, add, remove, extra_actions=()) -> QWidget:
         page = QWidget()
@@ -538,8 +659,21 @@ class MainWindow(QMainWindow):
         self.xray_dir = QLineEdit(self.config.settings.xray_dir)
         self.ghproxy = QLineEdit(self.config.settings.ghproxy)
         self.ghproxy.setPlaceholderText("例如 https://gh-proxy.com")
-        self.dns_server = QLineEdit(self.config.settings.dns_server)
-        self.dns_server.setPlaceholderText("留空表示不配置 DNS")
+        self.dns_servers = QTextEdit()
+        self.dns_servers.setMaximumHeight(82)
+        self.dns_servers.setPlainText("\n".join(self.config.settings.dns_servers))
+        self.dns_servers.setPlaceholderText("每行一个 DNS，留空表示不配置")
+        dns_widget = QWidget()
+        dns_layout = QVBoxLayout(dns_widget)
+        dns_layout.setContentsMargins(0, 0, 0, 0)
+        dns_layout.addWidget(self.dns_servers)
+        dns_status_row = QHBoxLayout()
+        self.dns_test_status = QLabel("支持 DoH、UDP DNS 和 localhost")
+        self.dns_test_button = QPushButton("测试 DNS")
+        self.dns_test_button.clicked.connect(self.test_dns_servers)
+        dns_status_row.addWidget(self.dns_test_status, 1)
+        dns_status_row.addWidget(self.dns_test_button)
+        dns_layout.addLayout(dns_status_row)
         self.enable_ipv6 = QCheckBox()
         self.enable_ipv6.setChecked(self.config.settings.enable_ipv6)
         self.enable_xray_log = QCheckBox()
@@ -585,7 +719,7 @@ class MainWindow(QMainWindow):
         save.clicked.connect(self.save_settings)
         basic_form.addRow("Xray 目录", self.xray_dir)
         basic_form.addRow("ghproxy", self.ghproxy)
-        basic_form.addRow("可信 DNS", self.dns_server)
+        basic_form.addRow("可信 DNS", dns_widget)
         basic_form.addRow("启用 IPv6", self.enable_ipv6)
         basic_form.addRow("启用 Xray 日志", self.enable_xray_log)
         basic_form.addRow("Xray 日志等级", self.xray_log_level)
@@ -657,17 +791,18 @@ class MainWindow(QMainWindow):
             self.start_xray()
 
     def refresh(self) -> None:
-        self.node_table.setRowCount(len(self.config.nodes))
-        for row, node in enumerate(self.config.nodes):
-            result_text, success = self.node_results.get(node.id, ("未测试", True))
-            for column, value in enumerate(
-                (node.name, node.protocol, node.address, str(node.port), result_text)
-            ):
-                cell = QTableWidgetItem(value)
-                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if column == 4 and result_text != "未测试":
-                    cell.setForeground(QColor("#15803d" if success else "#b91c1c"))
-                self.node_table.setItem(row, column, cell)
+        self._refresh_node_table(
+            self.node_table, [node for node in self.config.nodes if not node.subscription]
+        )
+        for url, _buttons, table in self.subscription_controls:
+            self._refresh_node_table(
+                table,
+                [
+                    node
+                    for node in self.config.nodes
+                    if node.subscription and node.subscription_url == url
+                ],
+            )
         names = {node.id: node.name for node in self.config.nodes}
         route_names = {
             "global": "全局走代理",
@@ -703,8 +838,29 @@ class MainWindow(QMainWindow):
                 self.inbound_table.setItem(row, column, cell)
         self.update_action_states()
 
+    def _refresh_node_table(self, table: QTableWidget, nodes: list[Node]) -> None:
+        table.setRowCount(len(nodes))
+        for row, node in enumerate(nodes):
+            result_text, success = self.node_results.get(node.id, ("未测试", True))
+            for column, value in enumerate(
+                (node.name, node.protocol, node.address, str(node.port), result_text)
+            ):
+                cell = QTableWidgetItem(value)
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell.setData(Qt.ItemDataRole.UserRole, node.id)
+                if column == 4 and result_text != "未测试":
+                    cell.setForeground(QColor("#15803d" if success else "#b91c1c"))
+                table.setItem(row, column, cell)
+
+    def _selected_node(self, table: QTableWidget | None = None) -> Node | None:
+        table = table or self.node_table
+        row = table.currentRow()
+        cell = table.item(row, 0) if row >= 0 else None
+        node_id = cell.data(Qt.ItemDataRole.UserRole) if cell else None
+        return next((node for node in self.config.nodes if node.id == node_id), None)
+
     def update_action_states(self) -> None:
-        node_selected = 0 <= self.node_table.currentRow() < len(self.config.nodes)
+        node_selected = self._selected_node() is not None
         inbound_selected = 0 <= self.inbound_table.currentRow() < len(self.config.inbounds)
         testing = bool(self.test_worker and self.test_worker.isRunning())
         busy = testing
@@ -713,6 +869,18 @@ class MainWindow(QMainWindow):
         self.node_buttons["test"].setEnabled(bool(self.config.nodes) and not busy)
         self.node_buttons["add"].setEnabled(not busy)
         self.node_buttons["import"].setEnabled(not busy)
+        subscription_busy = bool(self.subscription_worker and self.subscription_worker.isRunning())
+        for url, buttons, table in self.subscription_controls:
+            selected = self._selected_node(table) is not None
+            has_nodes = any(
+                node.subscription and node.subscription_url == url for node in self.config.nodes
+            )
+            buttons["add"].setEnabled(not subscription_busy and not busy)
+            buttons["update"].setEnabled(bool(url) and not subscription_busy and not busy)
+            buttons["remove"].setEnabled(bool(url) and not subscription_busy and not busy)
+            buttons["copy"].setEnabled(selected and not busy)
+            buttons["test"].setEnabled(selected and not busy)
+            buttons["test_all"].setEnabled(has_nodes and not busy)
         self.inbound_buttons["add"].setEnabled(bool(self.config.nodes))
         self.inbound_buttons["edit"].setEnabled(inbound_selected)
         self.inbound_buttons["remove"].setEnabled(inbound_selected)
@@ -744,16 +912,16 @@ class MainWindow(QMainWindow):
             self.audit(f"新增节点：{self.config.nodes[-1].name}")
 
     def edit_node(self) -> None:
-        row = self.node_table.currentRow()
-        if row < 0:
+        original = self._selected_node()
+        if original is None:
             self.error("请先选择节点")
             return
-        original = self.config.nodes[row]
         dialog = NodeDialog(self, original)
         if dialog.exec():
-            self.config.nodes[row] = dialog.value()
+            index = self.config.nodes.index(original)
+            self.config.nodes[index] = dialog.value()
             self._save_refresh()
-            self.audit(f"编辑节点：{self.config.nodes[row].name}")
+            self.audit(f"编辑节点：{self.config.nodes[index].name}")
 
     def import_node(self) -> None:
         link, accepted = QInputDialog.getMultiLineText(self, "导入分享链接", "每行一个分享链接：")
@@ -775,25 +943,23 @@ class MainWindow(QMainWindow):
         if errors:
             self.error("\n".join(errors))
 
-    def copy_node_link(self) -> None:
-        row = self.node_table.currentRow()
-        if row < 0:
+    def copy_node_link(self, table: QTableWidget | None = None) -> None:
+        node = self._selected_node(table)
+        if node is None:
             self.error("请先选择节点")
             return
-        node = self.config.nodes[row]
         QApplication.clipboard().setText(build_share_link(node))
         self.audit(f"复制节点分享链接：{node.name}")
         self.tray.showMessage("Xray UI", "分享链接已复制到剪贴板")
 
-    def test_selected_node(self) -> None:
-        row = self.node_table.currentRow()
-        if row < 0:
+    def test_selected_node(self, table: QTableWidget | None = None) -> None:
+        node = self._selected_node(table)
+        if node is None:
             self.error("请先选择节点")
             return
         if self.test_worker and self.test_worker.isRunning():
             self.error("已有节点正在测试")
             return
-        node = self.config.nodes[row]
         self.testing_all_nodes = False
         self.test_queue.clear()
         self._start_node_test(node)
@@ -802,14 +968,26 @@ class MainWindow(QMainWindow):
         if not self.config.nodes:
             self.error("暂无可测试的节点")
             return
+        self._test_nodes(self.config.nodes)
+
+    def test_all_subscription_nodes(self, url: str) -> None:
+        nodes = [
+            node for node in self.config.nodes if node.subscription and node.subscription_url == url
+        ]
+        if not nodes:
+            self.error("暂无可测试的订阅节点")
+            return
+        self._test_nodes(nodes)
+
+    def _test_nodes(self, nodes: list[Node]) -> None:
         if self.test_worker and self.test_worker.isRunning():
             self.error("已有节点正在测试")
             return
         self.testing_all_nodes = True
         self.test_batch_success = 0
         self.test_batch_failed = 0
-        self.test_queue = [node.id for node in self.config.nodes]
-        for node in self.config.nodes:
+        self.test_queue = [node.id for node in nodes]
+        for node in nodes:
             self.node_results[node.id] = ("等待测试", True)
         self.audit(f"开始测试全部节点，共 {len(self.test_queue)} 个")
         self._start_next_node_test()
@@ -824,8 +1002,7 @@ class MainWindow(QMainWindow):
         self.testing_all_nodes = False
         self.refresh()
         message = (
-            f"全部节点测试完成：成功 {self.test_batch_success} 个，"
-            f"失败 {self.test_batch_failed} 个"
+            f"全部节点测试完成：成功 {self.test_batch_success} 个，失败 {self.test_batch_failed} 个"
         )
         self.audit(message)
         QMessageBox.information(self, "节点测试", message)
@@ -867,24 +1044,25 @@ class MainWindow(QMainWindow):
         if self.testing_all_nodes:
             QTimer.singleShot(0, self._start_next_node_test)
 
-    def _show_node_context_menu(self, position) -> None:
-        index = self.node_table.indexAt(position)
+    def _show_node_context_menu(self, position, table: QTableWidget | None = None) -> None:
+        table = table or self.node_table
+        index = table.indexAt(position)
         if not index.isValid():
             return
-        self.node_table.selectRow(index.row())
+        table.selectRow(index.row())
         from PySide6.QtWidgets import QMenu
 
         menu = QMenu(self)
         test_action = menu.addAction("测试此节点")
         test_action.setEnabled(not bool(self.test_worker and self.test_worker.isRunning()))
-        selected = menu.exec(self.node_table.viewport().mapToGlobal(position))
+        selected = menu.exec(table.viewport().mapToGlobal(position))
         if selected is test_action:
-            self.test_selected_node()
+            self.test_selected_node(table)
 
     def remove_node(self) -> None:
-        row = self.node_table.currentRow()
-        if row >= 0:
-            node_id = self.config.nodes[row].id
+        node = self._selected_node()
+        if node is not None:
+            node_id = node.id
             if any(
                 item.node_id == node_id
                 or (
@@ -895,9 +1073,106 @@ class MainWindow(QMainWindow):
             ):
                 self.error("该节点仍被入站使用")
                 return
-            self.config.nodes.pop(row)
+            self.config.nodes.remove(node)
             self._save_refresh()
             self.audit("删除节点")
+
+    def add_subscription(self) -> None:
+        url, accepted = QInputDialog.getText(self, "增加订阅", "订阅地址：")
+        url = url.strip()
+        if not accepted:
+            return
+        if not url:
+            self.error("订阅地址不能为空")
+            return
+        if url in self.config.settings.subscription_urls:
+            self.error("该订阅地址已存在，请使用“更新订阅”")
+            return
+        self._start_subscription_update(url)
+
+    def update_subscription(self, url: str) -> None:
+        if url not in self.config.settings.subscription_urls:
+            self.error("该订阅已经不存在")
+            return
+        self._start_subscription_update(url)
+
+    def _start_subscription_update(self, url: str) -> None:
+        self.subscription_worker = SubscriptionWorker(url)
+        self.subscription_worker.done.connect(self._subscription_done)
+        self.subscription_worker.failed.connect(self._subscription_failed)
+        self.subscription_worker.finished.connect(self.update_action_states)
+        self.subscription_worker.start()
+        self.audit("开始更新订阅")
+        self.update_action_states()
+
+    def _subscription_done(self, value: object) -> None:
+        new_nodes = list(value) if isinstance(value, list) else []
+        url = self.subscription_worker.url if self.subscription_worker else ""
+        old_nodes = [
+            node for node in self.config.nodes if node.subscription and node.subscription_url == url
+        ]
+        old_by_key = {self._subscription_node_key(node): node for node in old_nodes}
+        for node in new_nodes:
+            old = old_by_key.get(self._subscription_node_key(node))
+            if old:
+                node.id = old.id
+        new_ids = {node.id for node in new_nodes}
+        used_ids = {inbound.node_id for inbound in self.config.inbounds} | {
+            node_id for inbound in self.config.inbounds for node_id in inbound.round_robin_node_ids
+        }
+        missing_used = [
+            node for node in old_nodes if node.id in used_ids and node.id not in new_ids
+        ]
+        if missing_used:
+            self.error(
+                "订阅更新后，以下在用节点已不存在：" + "、".join(n.name for n in missing_used)
+            )
+            return
+        self.config.nodes = [
+            node
+            for node in self.config.nodes
+            if not (node.subscription and node.subscription_url == url)
+        ] + new_nodes
+        if url not in self.config.settings.subscription_urls:
+            self.config.settings.subscription_urls.append(url)
+        self.config.settings.subscription_url = url
+        self._save_refresh()
+        self._rebuild_subscription_pages()
+        self.refresh()
+        self.audit(f"订阅更新完成，共 {len(new_nodes)} 个节点")
+
+    def remove_subscription(self, url: str) -> None:
+        if url not in self.config.settings.subscription_urls:
+            self.error("该订阅已经不存在")
+            return
+        nodes = [
+            node for node in self.config.nodes if node.subscription and node.subscription_url == url
+        ]
+        used_ids = {inbound.node_id for inbound in self.config.inbounds} | {
+            node_id for inbound in self.config.inbounds for node_id in inbound.round_robin_node_ids
+        }
+        used = [node.name for node in nodes if node.id in used_ids]
+        if used:
+            self.error("无法删除订阅，以下节点仍被入站使用：" + "、".join(used))
+            return
+        self.config.nodes = [node for node in self.config.nodes if node not in nodes]
+        self.config.settings.subscription_urls.remove(url)
+        self.config.settings.subscription_url = (
+            self.config.settings.subscription_urls[0]
+            if self.config.settings.subscription_urls
+            else ""
+        )
+        self._save_refresh()
+        self._rebuild_subscription_pages()
+        self.refresh()
+        self.audit(f"删除订阅：{url}")
+
+    @staticmethod
+    def _subscription_node_key(node: Node) -> tuple[str, str, int, str, str]:
+        return node.protocol, node.address, node.port, node.credential, node.name
+
+    def _subscription_failed(self, reason: str) -> None:
+        self.error(f"订阅更新失败：{reason}")
 
     def add_inbound(self) -> None:
         if not self.config.nodes:
@@ -936,7 +1211,12 @@ class MainWindow(QMainWindow):
     def save_settings(self) -> None:
         self.config.settings.xray_dir = self.xray_dir.text().strip()
         self.config.settings.ghproxy = self.ghproxy.text().strip()
-        self.config.settings.dns_server = self.dns_server.text().strip()
+        self.config.settings.dns_servers = [
+            line.strip() for line in self.dns_servers.toPlainText().splitlines() if line.strip()
+        ]
+        self.config.settings.dns_server = (
+            self.config.settings.dns_servers[0] if self.config.settings.dns_servers else ""
+        )
         self.config.settings.enable_ipv6 = self.enable_ipv6.isChecked()
         self.config.settings.enable_xray_log = self.enable_xray_log.isChecked()
         self.config.settings.xray_log_level = str(self.xray_log_level.currentData())
@@ -958,6 +1238,36 @@ class MainWindow(QMainWindow):
             return
         self._save_refresh()
         self.audit("保存应用设置")
+
+    def test_dns_servers(self) -> None:
+        servers = [
+            line.strip() for line in self.dns_servers.toPlainText().splitlines() if line.strip()
+        ]
+        if not servers:
+            self.error("请先填写至少一个 DNS 服务器")
+            return
+        if self.dns_test_worker and self.dns_test_worker.isRunning():
+            return
+        self.dns_test_button.setEnabled(False)
+        self.dns_test_status.setText("正在依次测试…")
+        self.dns_test_worker = DnsTestWorker(servers)
+        self.dns_test_worker.done.connect(self._dns_test_done)
+        self.dns_test_worker.start()
+
+    def _dns_test_done(self, value: object) -> None:
+        results = list(value) if isinstance(value, list) else []
+        labels: list[str] = []
+        details: list[str] = []
+        for server, elapsed, reason in results:
+            label = server.split("//", 1)[-1].split("/", 1)[0]
+            labels.append(f"{label}：{elapsed} ms" if elapsed is not None else f"{label}：失败")
+            details.append(
+                f"{server}：{elapsed} ms" if elapsed is not None else f"{server}：{reason}"
+            )
+        self.dns_test_status.setText("；".join(labels))
+        self.dns_test_status.setToolTip("\n".join(details))
+        self.dns_test_button.setEnabled(True)
+        self.audit("DNS 测试完成：" + "；".join(labels))
 
     def start_xray(self) -> None:
         try:
@@ -1017,18 +1327,49 @@ class MainWindow(QMainWindow):
 
     def _update_done(self, text: str) -> None:
         self.audit(text)
-        QMessageBox.information(self, "完成", text)
+        if not self.pending_close:
+            QMessageBox.information(self, "完成", text)
 
     def error(self, text: str) -> None:
         self.logger.error("[UI] %s", text)
         if hasattr(self, "logs"):
             self.logs.append(f"[{self._log_time()}] [错误] {text}")
-        QMessageBox.critical(self, "错误", text)
+        if not self.pending_close:
+            QMessageBox.critical(self, "错误", text)
 
     def closeEvent(self, event) -> None:
+        running = self._running_workers()
+        if running:
+            self.pending_close = True
+            for worker in running:
+                worker.requestInterruption()
+            self.audit("等待后台任务结束后退出")
+            self.hide()
+            event.ignore()
+            QTimer.singleShot(100, self._finish_pending_close)
+            return
         if not self.closing_all:
             self.audit("退出 UI，Xray 保持后台运行")
         event.accept()
+
+    def _running_workers(self) -> list[QThread]:
+        workers = (
+            self.worker,
+            self.test_worker,
+            self.subscription_worker,
+            self.dns_test_worker,
+        )
+        return [worker for worker in workers if worker and worker.isRunning()]
+
+    def _finish_pending_close(self) -> None:
+        if not self.pending_close:
+            return
+        if self._running_workers():
+            QTimer.singleShot(100, self._finish_pending_close)
+            return
+        if not self.closing_all:
+            self.audit("后台任务已结束，退出 UI，Xray 保持后台运行")
+        QApplication.instance().quit()
 
     def _show_window(self) -> None:
         self.show()

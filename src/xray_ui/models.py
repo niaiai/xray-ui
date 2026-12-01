@@ -46,6 +46,8 @@ class Node:
     kcp_mtu: int = 0
     kcp_tti: int = 0
     header_type: str = "none"
+    subscription: bool = False
+    subscription_url: str = ""
     id: str = field(default_factory=new_id)
 
     @classmethod
@@ -87,6 +89,12 @@ class AppSettings:
     xray_dir: str = "./"
     ghproxy: str = "https://gh-proxy.com"
     dns_server: str = "https://1.1.1.1/dns-query"
+    dns_servers: list[str] = field(
+        default_factory=lambda: [
+            "https://dns.alidns.com/dns-query",
+            "https://1.1.1.1/dns-query",
+        ]
+    )
     enable_ipv6: bool = False
     enable_xray_log: bool = True
     xray_log_level: str = "warning"
@@ -95,6 +103,8 @@ class AppSettings:
     auto_update: bool = True
     auto_start_xray: bool = False
     start_with_windows: bool = False
+    subscription_url: str = ""
+    subscription_urls: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> AppSettings:
@@ -104,6 +114,18 @@ class AppSettings:
         if not migrated.get("ghproxy"):
             migrated["ghproxy"] = "https://gh-proxy.com"
         migrated.setdefault("dns_server", "https://1.1.1.1/dns-query")
+        if "dns_servers" not in migrated:
+            old_dns = migrated["dns_server"]
+            migrated["dns_servers"] = (
+                [
+                    "https://dns.alidns.com/dns-query",
+                    "https://1.1.1.1/dns-query",
+                ]
+                if old_dns == "https://1.1.1.1/dns-query"
+                else [old_dns]
+                if old_dns
+                else []
+            )
         migrated.setdefault("enable_ipv6", False)
         migrated.setdefault("enable_xray_log", True)
         migrated.setdefault("xray_log_level", "warning")
@@ -112,6 +134,11 @@ class AppSettings:
         if migrated["xray_log_level"] not in {"debug", "info", "warning", "error"}:
             migrated["xray_log_level"] = "warning"
         migrated.setdefault("use_ghproxy", True)
+        migrated.setdefault("subscription_url", "")
+        migrated.setdefault(
+            "subscription_urls",
+            [migrated["subscription_url"]] if migrated["subscription_url"] else [],
+        )
         return cls(**migrated)
 
 
@@ -144,7 +171,7 @@ class AppConfig:
             elif item.get("route_mode") == "bypass_private":
                 item["route_mode"] = "global"
                 item["skip_private"] = True
-        return cls(
+        config = cls(
             schema_version=2,
             settings=AppSettings.from_dict(value.get("settings", {})),
             nodes=[Node.from_dict(item) for item in value.get("nodes", [])],
@@ -152,6 +179,12 @@ class AppConfig:
             proxy_domains=list(dict.fromkeys(proxy_domains)),
             direct_domains=list(dict.fromkeys(direct_domains)),
         )
+        legacy_url = config.settings.subscription_url
+        if legacy_url:
+            for node in config.nodes:
+                if node.subscription and not node.subscription_url:
+                    node.subscription_url = legacy_url
+        return config
 
     def validate(self) -> list[str]:
         errors: list[str] = []
