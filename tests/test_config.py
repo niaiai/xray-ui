@@ -52,6 +52,7 @@ def test_inbound_overrides_polluted_ip_and_uses_trusted_dns():
     config, _, _inbound = sample_config()
     result = build_xray_config(config)
     assert result["inbounds"][0]["sniffing"]["routeOnly"] is False
+    assert result["inbounds"][0]["sniffing"]["destOverride"] == ["http", "tls"]
     assert result["dns"] == {
         "hosts": {
             "dns.alidns.com": ["223.5.5.5", "223.6.6.6"],
@@ -141,7 +142,7 @@ def test_socks_inbound_supports_password_authentication():
     assert settings == {
         "auth": "password",
         "users": [{"user": "gec", "pass": "secret"}],
-        "udp": True,
+        "udp": False,
     }
 
 

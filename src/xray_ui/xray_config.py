@@ -164,7 +164,8 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
             {
                 "auth": "password" if users else "noauth",
                 "users": users,
-                "udp": True,
+                # 禁用 SOCKS UDP，防止浏览器尝试 QUIC/HTTP3 后长时间等待回退。
+                "udp": False,
             }
             if inbound.protocol == "socks"
             else {"users": users}
@@ -178,9 +179,7 @@ def build_xray_config(config: AppConfig) -> dict[str, Any]:
                 "settings": settings,
                 "sniffing": {
                     "enabled": True,
-                    "destOverride": (
-                        ["http", "tls", "quic"] if inbound.protocol == "socks" else ["http", "tls"]
-                    ),
+                    "destOverride": ["http", "tls"],
                     # 允许用 TLS SNI / HTTP Host 覆盖客户端传入的污染 IP。
                     "routeOnly": False,
                 },
